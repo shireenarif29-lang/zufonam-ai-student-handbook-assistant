@@ -1,5 +1,20 @@
 
+"""
+ZUFONAM AI Student Handbook Assistant
+
+A Retrieval-Augmented Generation (RAG) application that answers
+student questions using uploaded undergraduate and postgraduate
+student handbooks.
+"""
+
 import streamlit as st
+
+from utils.pdf_processor import validate_pdf, extract_pdf_text
+from utils.text_chunker import chunk_text
+from utils.embeddings import generate_embeddings
+from utils.vector_store import create_vector_store
+from utils.rag_pipeline import generate_handbook_response
+
 
 # --------------------------------------------------
 # PAGE CONFIGURATION
@@ -7,206 +22,414 @@ import streamlit as st
 
 st.set_page_config(
     page_title="ZUFONAM AI Student Handbook Assistant",
-    page_icon="📘",
-    layout="wide",
-    initial_sidebar_state="expanded"
+    page_icon="🎓",
+    layout="wide"
 )
 
+
 # --------------------------------------------------
-# INSTITUTIONAL BRANDING
+# SESSION STATE
 # --------------------------------------------------
 
-st.markdown(
-    """
-    <div style="text-align:center; padding:15px;">
-        <h2 style="color:#174A70; margin-bottom:5px;">
-            ZIAUDDIN UNIVERSITY
-        </h2>
-        <h4 style="color:#555; margin-top:0;">
-            FACULTY OF NURSING AND MIDWIFERY
-        </h4>
-        <h1 style="color:#174A70;">
-            📘 AI STUDENT HANDBOOK ASSISTANT
-        </h1>
-        <p style="font-size:17px; color:#666;">
-            Your Intelligent Academic Guide to Undergraduate
-            and Postgraduate Programmes
-        </p>
-    </div>
-    """,
-    unsafe_allow_html=True
+if "undergraduate_store" not in st.session_state:
+    st.session_state.undergraduate_store = None
+
+if "postgraduate_store" not in st.session_state:
+    st.session_state.postgraduate_store = None
+
+if "undergraduate_ready" not in st.session_state:
+    st.session_state.undergraduate_ready = False
+
+if "postgraduate_ready" not in st.session_state:
+    st.session_state.postgraduate_ready = False
+
+
+# --------------------------------------------------
+# APPLICATION HEADER
+# --------------------------------------------------
+
+st.title("🎓 ZUFONAM AI Student Handbook Assistant")
+
+st.subheader(
+    "Your AI-powered guide to Ziauddin University "
+    "student handbook information"
+)
+
+st.write(
+    "Ask questions about university policies, academic "
+    "requirements, student responsibilities, and procedures. "
+    "Answers are generated using the uploaded student handbooks."
 )
 
 st.divider()
+
 
 # --------------------------------------------------
 # SIDEBAR
 # --------------------------------------------------
 
-with st.sidebar:
+st.sidebar.title("📚 Handbook Management")
 
-    st.title("📚 Handbook Library")
-
-    st.write(
-        "Upload the approved university handbooks "
-        "to prepare them for AI-powered searching."
-    )
-
-    st.subheader("1. Undergraduate Handbook")
-
-    undergraduate_pdf = st.file_uploader(
-        "Upload Undergraduate Student Handbook",
-        type=["pdf"],
-        key="undergraduate_pdf"
-    )
-
-    if undergraduate_pdf:
-        st.success(
-            f"Selected: {undergraduate_pdf.name}"
-        )
-
-    st.divider()
-
-    st.subheader("2. Postgraduate Handbook")
-
-    postgraduate_pdf = st.file_uploader(
-        "Upload Postgraduate Student Handbook",
-        type=["pdf"],
-        key="postgraduate_pdf"
-    )
-
-    if postgraduate_pdf:
-        st.success(
-            f"Selected: {postgraduate_pdf.name}"
-        )
-
-    st.divider()
-
-    st.subheader("Application Information")
-
-    st.caption("Institution: Ziauddin University")
-    st.caption("Faculty: Nursing and Midwifery")
-    st.caption("AI Provider: Groq")
-    st.caption("Search Technology: FAISS")
-
-    if st.button("Clear Conversation", use_container_width=True):
-        st.session_state.messages = []
-        st.rerun()
-
-# --------------------------------------------------
-# INITIALIZE CHAT HISTORY
-# --------------------------------------------------
-
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-# --------------------------------------------------
-# WELCOME SECTION
-# --------------------------------------------------
-
-st.subheader("Welcome to Your Academic Guide")
-
-st.write(
-    """
-    Ask questions about academic policies, examination
-    regulations, attendance, academic progression,
-    research requirements and other matters documented
-    in the ZUFONAM student handbooks.
-    """
+st.sidebar.info(
+    "Upload the relevant undergraduate and postgraduate "
+    "student handbooks to activate the assistant."
 )
 
-st.info(
-    "This assistant will provide answers based on the "
-    "uploaded university handbooks. Official university "
-    "clarification should be sought when required."
+st.sidebar.caption(
+    "PDF files are processed for searching. Uploaded documents "
+    "and their indexes are currently held in the active session."
 )
 
-# --------------------------------------------------
-# HANDBOOK SEARCH MODE
-# --------------------------------------------------
-
-st.subheader("Select Your Handbook")
-
-search_mode = st.radio(
-    "Which handbook should the assistant consult?",
-    [
-        "Undergraduate Handbook",
-        "Postgraduate Handbook",
-        "Both Handbooks"
-    ],
-    horizontal=True
-)
 
 # --------------------------------------------------
-# DOCUMENT STATUS
+# PDF UPLOAD SECTION
 # --------------------------------------------------
 
-st.subheader("Handbook Upload Status")
+st.header("1. Upload Student Handbooks")
 
 col1, col2 = st.columns(2)
 
 with col1:
-    if undergraduate_pdf:
-        st.success("Undergraduate PDF selected")
-    else:
-        st.warning("Undergraduate PDF not uploaded")
+    st.subheader("Undergraduate Handbooks")
+
+    undergraduate_files = st.file_uploader(
+        "Upload undergraduate handbook PDF files",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key="undergraduate_upload"
+    )
 
 with col2:
-    if postgraduate_pdf:
-        st.success("Postgraduate PDF selected")
-    else:
-        st.warning("Postgraduate PDF not uploaded")
+    st.subheader("Postgraduate Handbooks")
+
+    postgraduate_files = st.file_uploader(
+        "Upload postgraduate handbook PDF files",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key="postgraduate_upload"
+    )
+
 
 # --------------------------------------------------
-# CHAT HISTORY DISPLAY
+# HANDBOOK PROCESSING FUNCTION
+# --------------------------------------------------
+
+def process_handbooks(uploaded_files, handbook_type):
+
+    if not uploaded_files:
+        return None, 0
+
+    all_pages = []
+
+    progress = st.progress(0)
+    status = st.empty()
+
+    total_files = len(uploaded_files)
+
+    for file_number, uploaded_file in enumerate(
+        uploaded_files,
+        start=1
+    ):
+
+        status.write(
+            f"Processing {uploaded_file.name}..."
+        )
+
+        is_valid, message = validate_pdf(uploaded_file)
+
+        if not is_valid:
+            raise ValueError(
+                f"{uploaded_file.name}: {message}"
+            )
+
+        extracted_pages = extract_pdf_text(
+            uploaded_file,
+            handbook_type
+        )
+
+        all_pages.extend(extracted_pages)
+
+        progress.progress(
+            int((file_number / total_files) * 50)
+        )
+
+    status.write("Splitting handbook text into chunks...")
+
+    chunks = chunk_text(all_pages)
+
+    if not chunks:
+        raise ValueError(
+            f"No readable text chunks found in {handbook_type} handbooks."
+        )
+
+    progress.progress(60)
+
+    status.write("Generating semantic embeddings...")
+
+    embeddings = generate_embeddings(chunks)
+
+    progress.progress(90)
+
+    status.write("Building FAISS search index...")
+
+    vector_store = create_vector_store(
+        chunks,
+        embeddings
+    )
+
+    progress.progress(100)
+    status.success(
+        f"{handbook_type} handbooks processed successfully!"
+    )
+
+    return vector_store, len(chunks)
+
+
+# --------------------------------------------------
+# BUILD HANDBOOK INDEXES
+# --------------------------------------------------
+
+st.header("2. Prepare Handbook Search Indexes")
+
+if st.button(
+    "⚙️ Process Uploaded Handbooks",
+    type="primary",
+    use_container_width=True
+):
+
+    if not undergraduate_files and not postgraduate_files:
+        st.warning(
+            "Please upload at least one undergraduate or "
+            "postgraduate handbook PDF."
+        )
+
+    else:
+
+        try:
+
+            if undergraduate_files:
+
+                with st.spinner(
+                    "Preparing undergraduate handbooks..."
+                ):
+
+                    store, count = process_handbooks(
+                        undergraduate_files,
+                        "Undergraduate"
+                    )
+
+                    st.session_state.undergraduate_store = store
+                    st.session_state.undergraduate_ready = True
+
+                    st.success(
+                        f"Undergraduate index ready: {count} text chunks."
+                    )
+
+            if postgraduate_files:
+
+                with st.spinner(
+                    "Preparing postgraduate handbooks..."
+                ):
+
+                    store, count = process_handbooks(
+                        postgraduate_files,
+                        "Postgraduate"
+                    )
+
+                    st.session_state.postgraduate_store = store
+                    st.session_state.postgraduate_ready = True
+
+                    st.success(
+                        f"Postgraduate index ready: {count} text chunks."
+                    )
+
+        except Exception as e:
+
+            st.error(
+                f"Handbook processing failed: {str(e)}"
+            )
+
+
+# --------------------------------------------------
+# HANDBOOK STATUS
 # --------------------------------------------------
 
 st.divider()
-st.subheader("Ask Your Academic Question")
 
-for message in st.session_state.messages:
+st.header("3. Handbook Availability")
 
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+status_col1, status_col2 = st.columns(2)
+
+with status_col1:
+
+    if st.session_state.undergraduate_ready:
+        st.success("Undergraduate handbook: Ready")
+    else:
+        st.warning("Undergraduate handbook: Not processed")
+
+
+with status_col2:
+
+    if st.session_state.postgraduate_ready:
+        st.success("Postgraduate handbook: Ready")
+    else:
+        st.warning("Postgraduate handbook: Not processed")
+
 
 # --------------------------------------------------
-# QUESTION INPUT
+# STUDENT QUESTION SECTION
 # --------------------------------------------------
 
-question = st.chat_input(
-    "Type your academic question here..."
+st.divider()
+
+st.header("4. Ask the AI Student Assistant")
+
+search_mode = st.selectbox(
+    "Select the handbook you want to search",
+    [
+        "Undergraduate",
+        "Postgraduate",
+        "Both"
+    ]
 )
 
-if question:
+question = st.text_area(
+    "Enter your question",
+    placeholder=(
+        "For example: What are the university's "
+        "attendance requirements?"
+    ),
+    height=100
+)
 
-    st.session_state.messages.append(
-        {
-            "role": "user",
-            "content": question
-        }
-    )
+ask_button = st.button(
+    "🔍 Ask Question",
+    type="primary",
+    use_container_width=True
+)
 
-    with st.chat_message("user"):
-        st.markdown(question)
 
-    with st.chat_message("assistant"):
-        st.info(
-            "Your question has been received. "
-            "The PDF processing, intelligent handbook "
-            "search and Groq AI response functions will "
-            "be connected in the next development stages."
+# --------------------------------------------------
+# QUESTION VALIDATION AND ANSWER GENERATION
+# --------------------------------------------------
+
+if ask_button:
+
+    if not question.strip():
+
+        st.warning("Please enter a question.")
+
+    else:
+
+        undergraduate_store = (
+            st.session_state.undergraduate_store
         )
 
-    st.session_state.messages.append(
-        {
-            "role": "assistant",
-            "content": (
-                "Your question has been received. "
-                "The AI handbook search functionality "
-                "is being developed."
+        postgraduate_store = (
+            st.session_state.postgraduate_store
+        )
+
+        if search_mode == "Undergraduate":
+
+            if undergraduate_store is None:
+                st.warning(
+                    "Please upload and process an undergraduate "
+                    "handbook first."
+                )
+                st.stop()
+
+        elif search_mode == "Postgraduate":
+
+            if postgraduate_store is None:
+                st.warning(
+                    "Please upload and process a postgraduate "
+                    "handbook first."
+                )
+                st.stop()
+
+        elif search_mode == "Both":
+
+            if (
+                undergraduate_store is None
+                and postgraduate_store is None
+            ):
+                st.warning(
+                    "Please upload and process at least one handbook."
+                )
+                st.stop()
+
+        try:
+
+            with st.spinner(
+                "Searching handbooks and preparing your answer..."
+            ):
+
+                result = generate_handbook_response(
+                    question=question,
+                    undergraduate_store=undergraduate_store,
+                    postgraduate_store=postgraduate_store,
+                    search_mode=search_mode
+                )
+
+            st.subheader("Answer")
+
+            st.write(result["answer"])
+
+            if result["success"] and result["sources"]:
+
+                st.subheader("📖 Sources")
+
+                for source in result["sources"]:
+
+                    pages = source.get("page_numbers", [])
+
+                    if pages:
+                        page_text = ", ".join(
+                            str(page) for page in pages
+                        )
+                    else:
+                        page_text = "Page not identified"
+
+                    st.markdown(
+                        f"""
+                        **Handbook:** {source['handbook_type']}
+
+                        **Document:** {source['document_name']}
+
+                        **Page(s):** {page_text}
+                        """
+                    )
+
+                    st.divider()
+
+                with st.expander(
+                    "View supporting handbook excerpts"
+                ):
+
+                    for number, chunk in enumerate(
+                        result["retrieved_chunks"],
+                        start=1
+                    ):
+
+                        st.markdown(
+                            f"**Evidence {number}**"
+                        )
+
+                        st.write(chunk["chunk_text"])
+
+                        st.caption(
+                            f"Similarity score: "
+                            f"{chunk.get('score', 0):.3f}"
+                        )
+
+                        st.divider()
+
+        except Exception as e:
+
+            st.error(
+                f"Unable to process your question: {str(e)}"
             )
-        }
-    )
+
 
 # --------------------------------------------------
 # FOOTER
@@ -214,16 +437,13 @@ if question:
 
 st.divider()
 
-st.markdown(
-    """
-    <div style="text-align:center; color:#777; padding:10px;">
-        <p><b>Ziauddin University Faculty of Nursing and Midwifery</b></p>
-        <p>AI Student Handbook Assistant | Academic Guidance</p>
-        <p style="font-size:12px;">
-            For informational purposes. Refer to official
-            university authorities for formal clarification.
-        </p>
-    </div>
-    """,
-    unsafe_allow_html=True
+st.caption(
+    "ZUFONAM AI Student Handbook Assistant | "
+    "Ziauddin University Faculty of Nursing and Midwifery"
+)
+
+st.caption(
+    "This assistant provides information from uploaded "
+    "student handbooks. For official clarification, "
+    "please contact the relevant university office."
 )
