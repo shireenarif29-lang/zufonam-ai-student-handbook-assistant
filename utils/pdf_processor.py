@@ -1,63 +1,124 @@
 
+"""
+This module provides functions to validate, extract text from,
+and retrieve information about uploaded PDF files.
+"""
+
 from pypdf import PdfReader
-from io import BytesIO
+
+
+def validate_pdf(uploaded_file):
+    """
+    Validate an uploaded PDF file.
+
+    Returns:
+        tuple: (is_valid, message)
+    """
+
+    if uploaded_file is None:
+        return False, "No PDF file was uploaded."
+
+    if not uploaded_file.name.lower().endswith(".pdf"):
+        return False, "Please upload a valid PDF file."
+
+    try:
+        uploaded_file.seek(0)
+        reader = PdfReader(uploaded_file)
+
+        if reader.is_encrypted:
+            return False, "The PDF is password-protected."
+
+        if len(reader.pages) == 0:
+            return False, "The PDF contains no pages."
+
+        uploaded_file.seek(0)
+        return True, "PDF validated successfully."
+
+    except Exception as e:
+        return False, f"Unable to read PDF: {str(e)}"
+
+    finally:
+        uploaded_file.seek(0)
 
 
 def extract_pdf_text(uploaded_file, handbook_type):
     """
-    Extract text from a PDF handbook page by page.
+    Extract text page by page from an uploaded PDF.
 
-    Args:
+    Parameters:
         uploaded_file: Uploaded PDF file.
         handbook_type: Undergraduate or Postgraduate.
 
     Returns:
-        extracted_pages: List of extracted page records.
-        report: PDF processing summary.
+        list: Extracted text with page and handbook metadata.
     """
 
-    extracted_pages = []
-    empty_pages = []
+    pages_data = []
 
     try:
-        pdf_bytes = uploaded_file.getvalue()
+        uploaded_file.seek(0)
+        reader = PdfReader(uploaded_file)
 
-        reader = PdfReader(BytesIO(pdf_bytes))
-
-        total_pages = len(reader.pages)
+        if reader.is_encrypted:
+            raise ValueError("The PDF is password-protected.")
 
         for page_number, page in enumerate(reader.pages, start=1):
 
-            try:
-                page_text = page.extract_text()
+            text = page.extract_text() or ""
+            text = text.strip()
 
-                if page_text and page_text.strip():
+            if not text:
+                continue
 
-                    extracted_pages.append({
-                        "handbook_type": handbook_type,
-                        "document_name": uploaded_file.name,
-                        "page_number": page_number,
-                        "page_text": page_text.strip()
-                    })
+            pages_data.append({
+                "text": text,
+                "page": page_number,
+                "handbook": handbook_type,
+                "source": uploaded_file.name
+            })
 
-                else:
-                    empty_pages.append(page_number)
+        if not pages_data:
+            raise ValueError(
+                "No readable text was found in this PDF. "
+                "It may be a scanned document requiring OCR."
+            )
 
-            except Exception:
-                empty_pages.append(page_number)
+        return pages_data
 
-        report = {
-            "document_name": uploaded_file.name,
-            "handbook_type": handbook_type,
-            "total_pages": total_pages,
-            "extracted_pages": len(extracted_pages),
-            "empty_or_unreadable_pages": empty_pages
+    except Exception as e:
+        raise ValueError(
+            f"PDF extraction failed: {str(e)}"
+        ) from e
+
+    finally:
+        uploaded_file.seek(0)
+
+
+def get_pdf_info(uploaded_file):
+    """
+    Retrieve basic information about an uploaded PDF.
+
+    Returns:
+        dict: PDF filename, page count, and file size.
+    """
+
+    try:
+        uploaded_file.seek(0)
+        reader = PdfReader(uploaded_file)
+
+        if reader.is_encrypted:
+            raise ValueError("The PDF is password-protected.")
+
+        return {
+            "filename": uploaded_file.name,
+            "total_pages": len(reader.pages),
+            "file_size": len(uploaded_file.getvalue())
         }
 
-        return extracted_pages, report
-
-    except Exception as error:
-
+    except Exception as e:
         raise ValueError(
-            f"Unable to process PDF: {str(error)}"
-        )
+            f"Unable to retrieve PDF information: {str(e)}"
+        ) from e
+
+    finally:
+        uploaded_file.seek(0)
